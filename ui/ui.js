@@ -55,12 +55,14 @@ function setStatus(msg, isErr = false) {
 async function run(label, fn, btn) {
   if (btn) btn.disabled = true;
   setStatus(label);
+  busy++;
   try {
     await fn();
     setStatus('');
   } catch (e) {
     setStatus(e.message, true);
   } finally {
+    busy--;
     if (btn) btn.disabled = false;
   }
 }
@@ -129,6 +131,79 @@ function makeSortable(node, handle, kind, id, acctId) {
   });
 }
 
+// One character row, plus its launch-options editor when open. `fav` = shown inside the
+// Favourites group (no drag handle, hide or remove buttons there; those live on the account).
+function charRows(state, a, c, fav) {
+  const n = state.running.filter((r) => r.accountId === a.id && r.characterId === c.accountId).length;
+  const m = membershipOf(c);
+  const launchBtn = el('button', { class: 'primary' }, 'Play');
+  launchBtn.addEventListener('click', () => run(`Launching ${c.displayName || 'character'}…`, () => api.launch(a.id, c.accountId), launchBtn));
+  let rmBtn = '';
+  if (a.imported && !fav) {
+    rmBtn = el('button', { class: 'eye danger', title: 'Remove this imported character', style: 'color:var(--muted)' }, '✕');
+    let armedRm = null;
+    rmBtn.addEventListener('click', () => {
+      if (armedRm) {
+        clearTimeout(armedRm);
+        run('Removing…', () => api.removeImportedCharacter(c.accountId), rmBtn);
+        return;
+      }
+      rmBtn.textContent = 'Sure?';
+      armedRm = setTimeout(() => { armedRm = null; rmBtn.textContent = '✕'; }, 3000);
+    });
+  }
+  const client = state.settings.client;
+  const clientName = client === 'official' ? 'official client' : 'RuneLite';
+  const own = (c.args || {})[client] || '';
+  const gear = el('button', {
+    class: 'eye',
+    style: own ? 'color:var(--gold)' : 'color:var(--muted)',
+    title: own ? `Custom ${clientName} options set (click to edit)` : `Set ${clientName} launch options for this character`,
+  }, '⚙');
+  gear.addEventListener('click', () => {
+    openOpts.has(c.accountId) ? openOpts.delete(c.accountId) : openOpts.add(c.accountId);
+    render(current);
+  });
+  const starBtn = el('button', {
+    class: 'eye',
+    style: c.favorite ? 'color:var(--gold)' : 'color:var(--muted)',
+    title: c.favorite ? 'Remove from favourites' : 'Add to favourites',
+  }, c.favorite ? '★' : '☆');
+  starBtn.addEventListener('click', () => run('', () => api.setFavorite(a.id, c.accountId, !c.favorite), starBtn));
+  const rowGrip = fav ? '' : el('span', { class: 'grip', title: 'Drag to reorder' }, '☰');
+  let hideBtn = '';
+  if (!fav) {
+    hideBtn = el('button', { class: 'eye', title: c.hidden ? 'Unhide this character' : 'Hide this character' }, eye(c.hidden));
+    hideBtn.addEventListener('click', () => run('', () => api.setHidden(a.id, c.accountId, !c.hidden), hideBtn));
+  }
+  const row = el('div', { class: c.hidden ? 'char is-hidden' : 'char' },
+      rowGrip,
+      hideBtn,
+      el('span', { class: 'char-name' }, c.displayName || el('span', { class: 'muted' }, '(no name set)')),
+      fav ? el('span', { class: 'muted small' }, a.name) : '',
+      el('span', { class: m.member ? 'member' : 'muted small' }, m.text),
+      n ? el('span', { class: 'badge' }, `● running${n > 1 ? ` ×${n}` : ''}`) : '',
+      rmBtn,
+      starBtn,
+      gear,
+      launchBtn,
+  );
+  if (!fav) makeSortable(row, rowGrip, 'char', c.accountId, a.id);
+  const out = [row];
+  if (openOpts.has(c.accountId)) {
+    const global = (state.settings.args || {})[client] || '';
+    const box = el('input', {
+      class: 'args',
+      spellcheck: 'false',
+      placeholder: global ? `Using global: ${global}` : 'Using global (none). Type to override',
+    });
+    box.value = own;
+    box.addEventListener('change', () => run('', () => api.setCharacterArgs(a.id, c.accountId, client, box.value)));
+    out.push(el('div', { class: 'char optrow' }, el('span', { class: 'muted small' }, `${clientName} options`), box));
+  }
+  return out;
+}
+
 function render(state) {
   current = state;
   $('#version').textContent = `v${state.version}`;
@@ -141,11 +216,35 @@ function render(state) {
     if (document.activeElement !== box) box.value = (state.settings.args || {})[k] || '';
   }
 
+  renderVault(state);
   const list = $('#accounts');
   list.replaceChildren();
+  if (state.vault.status !== 'ready') return; // locked or key unavailable: nothing to show
   if (!state.accounts.length) {
     list.append(el('div', { class: 'empty' }, 'No accounts yet. Add a Jagex account to get started.'));
     return;
+  }
+  // Favourited characters from every account, grouped at the top (they also stay in their account).
+  const favs = state.accounts.flatMap((a) => a.characters.filter((c) => c.favorite && !c.hidden).map((c) => ({ a, c })));
+  if (favs.length) {
+    const fhead = el('div', { class: 'acct-head', role: 'button', tabindex: '0' },
+      el('span', { class: 'chevron' }, '▾'),
+      el('span', { class: 'acct-name' }, '★ Favourites'),
+      el('span', { class: 'muted count' }, `${favs.length} char${favs.length === 1 ? '' : 's'}`));
+    const fcard = el('div', { class: collapsed.has('__favs') ? 'acct collapsed' : 'acct' }, fhead);
+    const ftoggle = (e) => {
+      if (e.target.closest('button')) return;
+      if (e.type === 'keydown' && e.key !== 'Enter' && e.key !== ' ') return;
+      e.preventDefault();
+      fcard.classList.toggle('collapsed') ? collapsed.add('__favs') : collapsed.delete('__favs');
+      saveCollapsed();
+    };
+    fhead.addEventListener('click', ftoggle);
+    fhead.addEventListener('keydown', ftoggle);
+    const fbody = el('div', { class: 'acct-body' });
+    for (const { a, c } of favs) fbody.append(...charRows(state, a, c, true));
+    fcard.append(fbody);
+    list.append(fcard);
   }
   for (const a of state.accounts) {
     const refreshBtn = el('button', { title: 'Refresh characters' }, '↻');
@@ -202,64 +301,7 @@ function render(state) {
     card.append(body);
     if (!a.characters.length) body.append(el('div', { class: 'char muted' }, 'No characters loaded — press ↻'));
     else if (!visible.length) body.append(el('div', { class: 'char muted' }, 'All characters are hidden — use the eye above to show them'));
-    for (const c of visible) {
-      const n = state.running.filter((r) => r.accountId === a.id && r.characterId === c.accountId).length;
-      const m = membershipOf(c);
-      const launchBtn = el('button', { class: 'primary' }, 'Play');
-      launchBtn.addEventListener('click', () => run(`Launching ${c.displayName || 'character'}…`, () => api.launch(a.id, c.accountId), launchBtn));
-      let rmBtn = '';
-      if (a.imported) {
-        rmBtn = el('button', { class: 'eye danger', title: 'Remove this imported character', style: 'color:var(--muted)' }, '✕');
-        let armedRm = null;
-        rmBtn.addEventListener('click', () => {
-          if (armedRm) {
-            clearTimeout(armedRm);
-            run('Removing…', () => api.removeImportedCharacter(c.accountId), rmBtn);
-            return;
-          }
-          rmBtn.textContent = 'Sure?';
-          armedRm = setTimeout(() => { armedRm = null; rmBtn.textContent = '✕'; }, 3000);
-        });
-      }
-      const client = state.settings.client;
-      const clientName = client === 'official' ? 'official client' : 'RuneLite';
-      const own = (c.args || {})[client] || '';
-      const gear = el('button', {
-        class: 'eye',
-        style: own ? 'color:var(--gold)' : 'color:var(--muted)',
-        title: own ? `Custom ${clientName} options set (click to edit)` : `Set ${clientName} launch options for this character`,
-      }, '⚙');
-      gear.addEventListener('click', () => {
-        openOpts.has(c.accountId) ? openOpts.delete(c.accountId) : openOpts.add(c.accountId);
-        render(current);
-      });
-      const rowGrip = el('span', { class: 'grip', title: 'Drag to reorder' }, '☰');
-      const hideBtn = el('button', { class: 'eye', title: c.hidden ? 'Unhide this character' : 'Hide this character' }, eye(c.hidden));
-      hideBtn.addEventListener('click', () => run('', () => api.setHidden(a.id, c.accountId, !c.hidden), hideBtn));
-      const row = el('div', { class: c.hidden ? 'char is-hidden' : 'char' },
-          rowGrip,
-          hideBtn,
-          el('span', { class: 'char-name' }, c.displayName || el('span', { class: 'muted' }, '(no name set)')),
-          el('span', { class: m.member ? 'member' : 'muted small' }, m.text),
-          n ? el('span', { class: 'badge' }, `● running${n > 1 ? ` ×${n}` : ''}`) : '',
-          rmBtn,
-          gear,
-          launchBtn,
-      );
-      makeSortable(row, rowGrip, 'char', c.accountId, a.id);
-      body.append(row);
-      if (openOpts.has(c.accountId)) {
-        const global = (state.settings.args || {})[client] || '';
-        const box = el('input', {
-          class: 'args',
-          spellcheck: 'false',
-          placeholder: global ? `Using global: ${global}` : 'Using global (none). Type to override',
-        });
-        box.value = own;
-        box.addEventListener('change', () => run('', () => api.setCharacterArgs(a.id, c.accountId, client, box.value)));
-        body.append(el('div', { class: 'char optrow' }, el('span', { class: 'muted small' }, `${clientName} options`), box));
-      }
-    }
+    for (const c of visible) body.append(...charRows(state, a, c, false));
     list.append(card);
   }
 }

@@ -47,8 +47,26 @@ Then check the result, e.g. `findstr /m /i <you> src-tauri\target\release\multij
 
 Settings and encrypted tokens are in the app data folder (`%APPDATA%\local.multijag`,
 `~/Library/Application Support/local.multijag`, `~/.local/share/local.multijag`). Tokens are
-AES-256-GCM encrypted with a key held in the OS keychain (a 0600 key file is the fallback when
-there is no keychain). 
+AES-256-GCM encrypted. The key is either held in the OS keychain or derived from a master password
+(see Security below).
+
+## Security
+
+- **Keychain (default).** The key lives in Windows Credential Manager / macOS Keychain / Linux
+  Secret Service. This stops casual access (copying the data folder, other users on the PC), but any
+  program running as *you* can read that key, so it is not a defence against malware on your account.
+- **Master password (optional, *Security* section).** The key is derived with Argon2id (64 MiB, 3
+  passes) and never stored: the app asks for the password at startup and when it auto-locks (idle
+  timer, default 15 minutes; *Lock* button in the header). While locked, no account data is shown or
+  usable. Forgetting the password can't be recovered: you'd sign in to your accounts again.
+- **Fails closed.** If the keychain can't be used, or the key is missing while accounts are saved,
+  the app says so and leaves your data alone: it never invents a replacement key or writes one to a
+  plain file. (Older versions did; a leftover `master.key` file is migrated into the keychain and
+  removed.) Retry, set a master password, or as a last resort erase the saved accounts and start over.
+- **Importing credentials** offers to overwrite and delete the original plaintext
+  `credentials.properties` files afterwards. On SSDs and with backups, copies may survive.
+- Launching hands the session to the client as environment variables, so other programs running as
+  you can read it while the game is open. That is how the official launcher works too.
 
 ## How it works
 

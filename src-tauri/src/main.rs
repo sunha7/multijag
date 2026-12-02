@@ -15,7 +15,10 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
 use jagex::Character;
-use store::{master_key, seal, unseal, Account, Secrets, Settings, Store};
+use store::{
+    b64, derive_key, has_secrets, keychain_delete, keychain_write, make_check, new_salt, open_vault, password_key, random_key,
+    remove_legacy_key, rekey, seal, unseal, Account, KeyMode, Opened, Secrets, Security, Settings, Store, MIN_PASSWORD_LEN,
+};
 
 /// GitHub repository the in-app update check looks at (latest published release).
 const REPO: &str = "sunha7/multijag";
@@ -29,9 +32,18 @@ struct UpdateInfo {
     available: bool,
 }
 
+/// The unlocked encryption key (if any) and why it's missing when it isn't.
+struct Vault {
+    key: Option<[u8; 32]>,
+    /// Set when the key couldn't be obtained (keychain trouble), as opposed to simply locked.
+    problem: Option<String>,
+    /// True while an old plaintext master.key is still the only copy of the key.
+    weak: bool,
+}
+
 struct AppState {
     store: Mutex<Store>,
-    key: [u8; 32],
+    vault: Mutex<Vault>,
     dir: PathBuf,
     running: Mutex<HashMap<u32, RunningView>>,
 }
@@ -61,19 +73,57 @@ struct View {
     settings: Settings,
     accounts: Vec<AccountView>,
     running: Vec<RunningView>,
+    vault: VaultView,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct VaultView {
+    /// "ready", "locked" (master password needed) or "problem" (key unavailable).
+    status: &'static str,
+    mode: KeyMode,
+    error: Option<String>,
+    /// The key is still in an old plaintext file.
+    weak: bool,
+    autolock_minutes: u32,
+    /// Whether there are saved credentials that would be lost by starting over.
+    has_secrets: bool,
+}
+
+/// The encryption key, or an error when the app is locked / the key is unavailable.
+fn key(st: &AppState) -> Result<[u8; 32], String> {
+    let v = st.vault.lock().unwrap();
+    v.key.ok_or_else(|| {
+        if v.problem.is_some() { "The key for your saved accounts is unavailable.".to_string() } else { "MultiJag is locked. Unlock it first.".to_string() }
+    })
 }
 
 fn view(st: &AppState) -> View {
     let store = st.store.lock().unwrap();
+    let vault = st.vault.lock().unwrap();
+    let status = if vault.key.is_some() { "ready" } else if vault.problem.is_some() { "problem" } else { "locked" };
     View {
         version: env!("CARGO_PKG_VERSION"),
         settings: store.settings.clone(),
-        accounts: store
-            .accounts
-            .iter()
-            .map(|a| AccountView { id: a.id.clone(), name: a.name.clone(), imported: a.imported, characters: a.characters.clone() })
-            .collect(),
+        // Nothing about the accounts is shown while locked.
+        accounts: if status != "ready" {
+            vec![]
+        } else {
+            store
+                .accounts
+                .iter()
+                .map(|a| AccountView { id: a.id.clone(), name: a.name.clone(), imported: a.imported, characters: a.characters.clone() })
+                .collect()
+        },
         running: st.running.lock().unwrap().values().cloned().collect(),
+        vault: VaultView {
+            status,
+            mode: store.security.mode,
+            error: vault.problem.clone(),
+            weak: vault.weak,
+            autolock_minutes: store.security.autolock_minutes,
+            has_secrets: has_secrets(&store),
+        },
     }
 }
 
@@ -103,13 +153,15 @@ fn with_account<T>(st: &AppState, id: &str, f: impl FnOnce(&mut Account) -> T) -
 }
 
 fn read_secrets(st: &AppState, id: &str) -> Result<Secrets, String> {
+    let k = key(st)?;
     let store = st.store.lock().unwrap();
     let acct = store.accounts.iter().find(|a| a.id == id).ok_or("Unknown account")?;
-    Ok(acct.secrets.as_deref().and_then(|b| unseal(&st.key, b)).unwrap_or_default())
+    Ok(acct.secrets.as_deref().and_then(|b| unseal(&k, b)).unwrap_or_default())
 }
 
 fn write_secrets(st: &AppState, id: &str, secrets: &Secrets) -> Result<(), String> {
-    with_account(st, id, |a| a.secrets = Some(seal(&st.key, secrets)))
+    let k = key(st)?;
+    with_account(st, id, |a| a.secrets = Some(seal(&k, secrets)))
 }
 
 async fn ensure_tokens(app: &AppHandle, id: &str) -> Result<Secrets, String> {
@@ -155,8 +207,9 @@ async fn add_account(app: AppHandle) -> Result<(), String> {
         let name = jagex::get_account_name(&tokens).await;
         let secrets = Secrets { tokens: Some(tokens), session_id: None, ..Default::default() };
         {
+            let k = key(&st)?;
             let mut store = st.store.lock().unwrap();
-            let sealed = Some(seal(&st.key, &secrets));
+            let sealed = Some(seal(&k, &secrets));
             if let Some(existing) = store.accounts.iter_mut().find(|a| a.id == sub) {
                 // Re-login of an already-added account: replace its tokens and webview data.
                 remove_webview_data(&st, &existing.partition);
@@ -206,6 +259,7 @@ async fn refresh_characters(app: AppHandle, id: String) -> Result<(), String> {
         characters.sort_by_key(pos);
         for c in &mut characters {
             c.hidden = a.characters.iter().any(|o| o.account_id == c.account_id && o.hidden);
+            c.favorite = a.characters.iter().any(|o| o.account_id == c.account_id && o.favorite);
             // Keep per-character launch options across refreshes.
             c.args = a.characters.iter().find(|o| o.account_id == c.account_id).map(|o| o.args.clone()).unwrap_or_default();
         }
@@ -331,6 +385,18 @@ fn set_hidden(app: AppHandle, id: String, character_id: String, hidden: bool) ->
     with_account(&st, &id, |a| {
         if let Some(c) = a.characters.iter_mut().find(|c| c.account_id == character_id) {
             c.hidden = hidden;
+        }
+    })?;
+    emit(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_favorite(app: AppHandle, id: String, character_id: String, favorite: bool) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    with_account(&st, &id, |a| {
+        if let Some(c) = a.characters.iter_mut().find(|c| c.account_id == character_id) {
+            c.favorite = favorite;
         }
     })?;
     emit(&app);
@@ -468,7 +534,7 @@ const IMPORTED_ID: &str = "imported";
 
 /// Adds characters to the single "Imported credentials" group (creating it if needed). Each
 /// character's JX_* values are kept in the group's encrypted secrets. Re-importing a character
-/// swaps in the fresh session but keeps its hidden flag and launch options.
+/// swaps in the fresh session but keeps its hidden/favourite flags and launch options.
 fn add_imported(store: &mut Store, key: &[u8; 32], items: Vec<(Character, HashMap<String, String>)>) {
     let pos = match store.accounts.iter().position(|a| a.id == IMPORTED_ID) {
         Some(p) => p,
@@ -524,8 +590,9 @@ fn migrate_legacy_imported(store: &mut Store, key: &[u8; 32]) -> bool {
 }
 
 #[tauri::command]
-fn remove_imported_character(app: AppHandle, character_id: String) {
+fn remove_imported_character(app: AppHandle, character_id: String) -> Result<(), String> {
     let st = app.state::<AppState>();
+    let k = key(&st)?;
     {
         let mut store = st.store.lock().unwrap();
         if let Some(pos) = store.accounts.iter().position(|a| a.id == IMPORTED_ID) {
@@ -534,27 +601,49 @@ fn remove_imported_character(app: AppHandle, character_id: String) {
             if acct.characters.is_empty() {
                 store.accounts.remove(pos);
             } else {
-                let mut secrets = acct.secrets.as_deref().and_then(|b| unseal(&st.key, b)).unwrap_or_default();
+                let mut secrets = acct.secrets.as_deref().and_then(|b| unseal(&k, b)).unwrap_or_default();
                 secrets.imported.remove(&character_id);
-                acct.secrets = Some(seal(&st.key, &secrets));
+                acct.secrets = Some(seal(&k, &secrets));
             }
             store.save(&st.dir);
         }
     }
     emit(&app);
+    Ok(())
+}
+
+/// Overwrites a file with zeros, then deletes it. Best effort only: SSDs and backups may keep
+/// copies, which is why the UI says so.
+fn shred_file(path: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let len = fs::metadata(path)?.len();
+    {
+        let mut f = fs::OpenOptions::new().write(true).open(path)?;
+        let zeros = vec![0u8; 8192];
+        let mut left = len;
+        while left > 0 {
+            let n = left.min(zeros.len() as u64) as usize;
+            f.write_all(&zeros[..n])?;
+            left -= n as u64;
+        }
+        f.sync_all()?;
+    }
+    fs::remove_file(path)
 }
 
 #[tauri::command]
 async fn import_credentials(app: AppHandle) -> Result<(), String> {
-    use tauri_plugin_dialog::DialogExt;
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    let st = app.state::<AppState>();
+    let k = key(&st)?; // fail before the file picker if locked
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog().file().set_title("Select credentials.properties file(s) to import").pick_files(move |p| {
         let _ = tx.send(p);
     });
     let Some(picked) = rx.await.map_err(|e| e.to_string())? else { return Ok(()) };
 
-    let st = app.state::<AppState>();
     let mut failures = Vec::new();
+    let mut imported: Vec<(PathBuf, String)> = Vec::new();
     for fp in picked {
         let path = fp.into_path().map_err(|e| e.to_string())?;
         let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -570,17 +659,225 @@ async fn import_credentials(app: AppHandle) -> Result<(), String> {
                     account_id: c.character_id,
                     display_name: c.display_name,
                     hidden: false,
+                    favorite: false,
                     args: HashMap::new(),
                     extra: Default::default(),
                 };
                 let mut store = st.store.lock().unwrap();
-                add_imported(&mut store, &st.key, vec![(character, c.env)]);
+                add_imported(&mut store, &k, vec![(character, c.env)]);
                 store.save(&st.dir);
+                imported.push((path, file));
             }
         }
     }
     emit(&app);
+
+    // The originals still hold the session in plain text: offer to remove them.
+    if !imported.is_empty() {
+        let names = imported.iter().map(|(_, n)| format!("  \u{2022} {n}")).collect::<Vec<_>>().join("\n");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        app.dialog()
+            .message(format!(
+                "Imported {} file(s). The original file(s) still contain the login session in plain text, readable by any program on this PC.\n\nDelete the original file(s) now?\n\n{names}\n\nThe files are overwritten before deletion, but on an SSD or with backups, copies may remain.",
+                imported.len()
+            ))
+            .title("Delete the plaintext originals?")
+            .kind(MessageDialogKind::Warning)
+            .buttons(MessageDialogButtons::OkCancelCustom("Delete originals".into(), "Keep them".into()))
+            .show(move |yes| {
+                let _ = tx.send(yes);
+            });
+        if rx.await.unwrap_or(false) {
+            for (path, name) in &imported {
+                if let Err(e) = shred_file(path) {
+                    failures.push(format!("{name}: could not delete ({e})"));
+                }
+            }
+        }
+    }
     if failures.is_empty() { Ok(()) } else { Err(format!("Could not import: {}", failures.join("; "))) }
+}
+
+// ---- master password, lock, key recovery ----
+
+fn set_vault(st: &AppState, key: Option<[u8; 32]>, problem: Option<String>, weak: bool) {
+    let mut v = st.vault.lock().unwrap();
+    *v = Vault { key, problem, weak };
+}
+
+/// Re-runs the key lookup (after the user fixed the keychain, or reset everything).
+fn reopen(st: &AppState) {
+    let opened = {
+        let store = st.store.lock().unwrap();
+        open_vault(&st.dir, &store)
+    };
+    match opened {
+        Opened::Ready { key, weak } => {
+            let mut store = st.store.lock().unwrap();
+            if store.security.check.is_none() {
+                store.security.check = Some(make_check(&key));
+                store.save(&st.dir);
+            }
+            drop(store);
+            set_vault(st, Some(key), None, weak);
+        }
+        Opened::Locked => set_vault(st, None, None, false),
+        Opened::Problem(m) => set_vault(st, None, Some(m), false),
+    }
+}
+
+#[tauri::command]
+fn retry_vault(app: AppHandle) {
+    reopen(&app.state::<AppState>());
+    emit(&app);
+}
+
+#[tauri::command]
+async fn unlock(app: AppHandle, password: String) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    if st.vault.lock().unwrap().key.is_some() {
+        return Ok(());
+    }
+    let sec = st.store.lock().unwrap().security.clone();
+    if sec.mode != KeyMode::Password {
+        return Err("No master password is set".into());
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || password_key(&sec, &password)).await.map_err(|e| e.to_string())?;
+    match result {
+        Ok(k) => {
+            set_vault(&st, Some(k), None, false);
+            emit(&app);
+            Ok(())
+        }
+        Err(e) => {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await; // slows guessing
+            Err(e)
+        }
+    }
+}
+
+#[tauri::command]
+fn lock(app: AppHandle) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    if st.store.lock().unwrap().security.mode != KeyMode::Password {
+        return Err("There is no master password to lock with".into());
+    }
+    set_vault(&st, None, None, false);
+    emit(&app);
+    Ok(())
+}
+
+/// Sets or changes the master password. `current` is required when one is already set.
+#[tauri::command]
+async fn set_master_password(app: AppHandle, current: Option<String>, new_password: String) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    if new_password.chars().count() < MIN_PASSWORD_LEN {
+        return Err(format!("Use at least {MIN_PASSWORD_LEN} characters"));
+    }
+    let (sec, any_secrets) = {
+        let store = st.store.lock().unwrap();
+        (store.security.clone(), has_secrets(&store))
+    };
+    let old_key: Option<[u8; 32]> = if sec.mode == KeyMode::Password {
+        let cur = current.ok_or("Enter your current password")?;
+        let sec2 = sec.clone();
+        Some(tauri::async_runtime::spawn_blocking(move || password_key(&sec2, &cur)).await.map_err(|e| e.to_string())??)
+    } else {
+        st.vault.lock().unwrap().key
+    };
+    if old_key.is_none() && any_secrets {
+        return Err("Your saved accounts can't be read right now, so they can't be moved to a password.".into());
+    }
+    let salt = new_salt();
+    let new_key = tauri::async_runtime::spawn_blocking(move || derive_key(&new_password, &salt)).await.map_err(|e| e.to_string())??;
+    {
+        let mut store = st.store.lock().unwrap();
+        let backup_sec = store.security.clone();
+        let backup_secrets: Vec<Option<String>> = store.accounts.iter().map(|a| a.secrets.clone()).collect();
+        rekey(&mut store, old_key.as_ref(), &new_key)?;
+        let minutes = if sec.mode == KeyMode::Keychain && sec.autolock_minutes == 0 { 15 } else { sec.autolock_minutes };
+        store.security = Security { mode: KeyMode::Password, salt: Some(b64(&salt)), check: Some(make_check(&new_key)), autolock_minutes: minutes };
+        if let Err(e) = store.try_save(&st.dir) {
+            store.security = backup_sec;
+            for (a, b) in store.accounts.iter_mut().zip(backup_secrets) {
+                a.secrets = b;
+            }
+            return Err(format!("Could not save: {e}"));
+        }
+    }
+    set_vault(&st, Some(new_key), None, false);
+    keychain_delete(); // the old key must not linger in the keychain
+    remove_legacy_key(&st.dir);
+    emit(&app);
+    Ok(())
+}
+
+/// Goes back to keychain protection. Needs the current password.
+#[tauri::command]
+async fn remove_master_password(app: AppHandle, current: String) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    let sec = st.store.lock().unwrap().security.clone();
+    if sec.mode != KeyMode::Password {
+        return Err("No master password is set".into());
+    }
+    let old_key = tauri::async_runtime::spawn_blocking(move || password_key(&sec, &current)).await.map_err(|e| e.to_string())??;
+    let new_key = random_key();
+    keychain_write(&new_key).map_err(|e| format!("The system keychain can't be used ({e}), so the password was left on."))?;
+    {
+        let mut store = st.store.lock().unwrap();
+        let backup_sec = store.security.clone();
+        let backup_secrets: Vec<Option<String>> = store.accounts.iter().map(|a| a.secrets.clone()).collect();
+        rekey(&mut store, Some(&old_key), &new_key)?;
+        store.security = Security { mode: KeyMode::Keychain, salt: None, check: Some(make_check(&new_key)), autolock_minutes: 0 };
+        if let Err(e) = store.try_save(&st.dir) {
+            store.security = backup_sec;
+            for (a, b) in store.accounts.iter_mut().zip(backup_secrets) {
+                a.secrets = b;
+            }
+            return Err(format!("Could not save: {e}"));
+        }
+    }
+    set_vault(&st, Some(new_key), None, false);
+    emit(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_autolock(app: AppHandle, minutes: u32) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    {
+        let mut store = st.store.lock().unwrap();
+        if store.security.mode != KeyMode::Password {
+            return Err("Auto-lock needs a master password".into());
+        }
+        store.security.autolock_minutes = minutes.min(24 * 60);
+        store.save(&st.dir);
+    }
+    emit(&app);
+    Ok(())
+}
+
+/// Last resort when the key can't be recovered: forget every saved account and start clean.
+#[tauri::command]
+fn reset_credentials(app: AppHandle) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    if st.vault.lock().unwrap().key.is_some() {
+        return Err("Only available when the key is unavailable".into());
+    }
+    {
+        let mut store = st.store.lock().unwrap();
+        for a in &store.accounts {
+            remove_webview_data(&st, &a.partition);
+        }
+        store.accounts.clear();
+        store.security = Security::default();
+        store.try_save(&st.dir).map_err(|e| e.to_string())?;
+    }
+    keychain_delete();
+    remove_legacy_key(&st.dir);
+    reopen(&st);
+    emit(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -655,12 +952,28 @@ fn main() {
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             fs::create_dir_all(&dir)?;
-            let key = master_key(&dir);
             let mut store = Store::load(&dir);
-            if migrate_legacy_imported(&mut store, &key) {
-                store.save(&dir);
+            let (key, problem, weak) = match open_vault(&dir, &store) {
+                Opened::Ready { key, weak } => (Some(key), None, weak),
+                Opened::Locked => (None, None, false),
+                Opened::Problem(m) => (None, Some(m), false),
+            };
+            if let Some(k) = &key {
+                let mut changed = migrate_legacy_imported(&mut store, k);
+                if store.security.check.is_none() {
+                    store.security.check = Some(make_check(k));
+                    changed = true;
+                }
+                if changed {
+                    store.save(&dir);
+                }
             }
-            app.manage(AppState { key, store: Mutex::new(store), dir, running: Mutex::new(HashMap::new()) });
+            app.manage(AppState {
+                vault: Mutex::new(Vault { key, problem, weak }),
+                store: Mutex::new(store),
+                dir,
+                running: Mutex::new(HashMap::new()),
+            });
             #[cfg(debug_assertions)]
             if let Ok(base) = std::env::var("MULTIJAG_CAPTURE_TEST") {
                 capture_selftest(app.handle().clone(), base);
@@ -676,12 +989,20 @@ fn main() {
             reorder_accounts,
             reorder_characters,
             set_hidden,
+            set_favorite,
             check_update,
             open_link,
             set_client,
             set_args,
             import_credentials,
             remove_imported_character,
+            retry_vault,
+            unlock,
+            lock,
+            set_master_password,
+            remove_master_password,
+            set_autolock,
+            reset_credentials,
             set_character_args,
             browse_client
         ])
@@ -697,13 +1018,91 @@ mod tests {
     use std::collections::HashMap;
 
     fn chr(id: &str, name: &str) -> Character {
-        Character { account_id: id.into(), display_name: Some(name.into()), hidden: false, args: HashMap::new(), extra: Default::default() }
+        Character { account_id: id.into(), display_name: Some(name.into()), hidden: false, favorite: false, args: HashMap::new(), extra: Default::default() }
     }
     fn env(sid: &str) -> HashMap<String, String> {
         HashMap::from([("JX_SESSION_ID".to_string(), sid.to_string())])
     }
     fn empty_store() -> Store {
-        Store { settings: Settings { client: "runelite".into(), paths: HashMap::new(), args: HashMap::new() }, accounts: vec![] }
+        Store { settings: Settings { client: "runelite".into(), paths: HashMap::new(), args: HashMap::new() }, accounts: vec![], security: Security::default() }
+    }
+
+    use crate::store::{decide, derive_key, key_matches, make_check, password_key, rekey, Decision, KeyMode, Security};
+
+    fn store_with_secret(key: &[u8; 32]) -> Store {
+        let mut st = empty_store();
+        let secrets = Secrets { cred_env: env("s"), ..Default::default() };
+        st.accounts.push(Account { id: "a".into(), name: "a".into(), partition: String::new(), characters: vec![], secrets: Some(seal(key, &secrets)), imported: false });
+        st
+    }
+
+    // --- the fail-closed key rules (the bug: a keychain hiccup used to create a new plaintext key) ---
+
+    #[test]
+    fn keychain_error_never_creates_a_key() {
+        let key = [1u8; 32];
+        let st = store_with_secret(&key);
+        assert!(matches!(decide(Err("boom".into()), None, &st), Decision::Problem(_)));
+        // even with nothing saved yet, a broken keychain is a problem, not a license to improvise
+        assert!(matches!(decide(Err("boom".into()), None, &empty_store()), Decision::Problem(_)));
+    }
+
+    #[test]
+    fn missing_key_with_data_is_a_problem_not_a_new_key() {
+        let st = store_with_secret(&[1u8; 32]);
+        assert!(matches!(decide(Ok(None), None, &st), Decision::Problem(_)));
+    }
+
+    #[test]
+    fn fresh_install_may_create_a_key() {
+        assert!(matches!(decide(Ok(None), None, &empty_store()), Decision::Fresh));
+    }
+
+    #[test]
+    fn matching_keychain_key_is_used_and_mismatch_is_a_problem() {
+        let key = [1u8; 32];
+        let st = store_with_secret(&key);
+        assert!(matches!(decide(Ok(Some(key)), None, &st), Decision::Keychain(_)));
+        assert!(matches!(decide(Ok(Some([2u8; 32])), None, &st), Decision::Problem(_)));
+    }
+
+    #[test]
+    fn legacy_master_key_file_is_honoured_only_if_it_matches() {
+        let key = [1u8; 32];
+        let st = store_with_secret(&key);
+        assert!(matches!(decide(Ok(None), Some(key), &st), Decision::Legacy { migrate: true, .. }));
+        assert!(matches!(decide(Err("x".into()), Some(key), &st), Decision::Legacy { migrate: false, .. }));
+        assert!(matches!(decide(Ok(None), Some([9u8; 32]), &st), Decision::Problem(_)));
+    }
+
+    // --- master password ---
+
+    #[test]
+    fn password_derivation_and_check() {
+        let salt = [7u8; 16];
+        let key = derive_key("correct horse", &salt).unwrap();
+        assert_eq!(key, derive_key("correct horse", &salt).unwrap());
+        assert_ne!(key, derive_key("correct horsf", &salt).unwrap());
+        let sec = Security { mode: KeyMode::Password, salt: Some(crate::store::b64(&salt)), check: Some(make_check(&key)), autolock_minutes: 15 };
+        assert_eq!(password_key(&sec, "correct horse").unwrap(), key);
+        assert_eq!(password_key(&sec, "wrong").unwrap_err(), "Wrong password");
+    }
+
+    #[test]
+    fn rekey_moves_data_and_is_all_or_nothing() {
+        let (old, new) = ([1u8; 32], [2u8; 32]);
+        let mut st = store_with_secret(&old);
+        assert!(key_matches(&st, &old) && !key_matches(&st, &new));
+        rekey(&mut st, Some(&old), &new).unwrap();
+        assert!(key_matches(&st, &new) && !key_matches(&st, &old));
+
+        // a wrong old key must leave everything untouched
+        let before = st.accounts[0].secrets.clone();
+        assert!(rekey(&mut st, Some(&[9u8; 32]), &[3u8; 32]).is_err());
+        assert_eq!(st.accounts[0].secrets, before);
+        assert!(rekey(&mut st, None, &[3u8; 32]).is_err());
+        // nothing to move: fine without an old key
+        assert!(rekey(&mut empty_store(), None, &[3u8; 32]).is_ok());
     }
 
     #[test]

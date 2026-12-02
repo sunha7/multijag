@@ -64,6 +64,25 @@
   details code { flex:1; font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--text); }
   input.args { flex:1; min-width:0; background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 8px; font:12px Consolas, monospace; }
   input.args:focus { outline:none; border-color:var(--gold); }
+  .overlay { position:fixed; inset:0; z-index:500; background:var(--bg); display:flex; align-items:center; justify-content:center; padding:20px; overflow:auto; }
+  .overlay[hidden] { display:none; }
+  .lockbox { width:100%; max-width:400px; display:flex; flex-direction:column; gap:12px; text-align:center; }
+  .lockbox h2 { margin:0; color:var(--gold); font-size:20px; }
+  .lockbox input { text-align:center; padding:8px; font-size:14px; }
+  dialog.pwdlg { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:10px; padding:16px; width:min(380px, calc(100vw - 32px)); }
+  dialog.pwdlg::backdrop, dialog.helpdlg::backdrop { background:rgba(0,0,0,.65); }
+  dialog.helpdlg { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:10px; padding:16px 18px; width:min(560px, calc(100vw - 32px)); max-height:85vh; overflow:auto; }
+  dialog.helpdlg h3 { margin:0 0 4px; color:var(--gold); font-size:17px; }
+  dialog.helpdlg h4 { margin:16px 0 6px; color:var(--gold); font-size:14px; }
+  dialog.helpdlg p, dialog.helpdlg li { font-size:13px; margin:6px 0; }
+  dialog.helpdlg ol, dialog.helpdlg ul { margin:6px 0; padding-left:22px; }
+  dialog.helpdlg li { margin:5px 0; }
+  dialog.helpdlg .dlg-actions { margin-top:14px; }
+  dialog.pwdlg input { padding:7px 8px; font:13px "Segoe UI", system-ui, sans-serif; }
+  .dlg-actions { display:flex; justify-content:flex-end; gap:8px; }
+  #weak { margin:10px 18px 0; padding:8px 12px; border:1px solid var(--red); border-radius:8px; background:var(--panel); display:flex; align-items:center; gap:10px; }
+  #weak[hidden] { display:none; }
+  #weak span { flex:1; }
   select { background:var(--panel); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 8px; font:inherit; }
 </style>
 </head>
@@ -74,10 +93,12 @@
     <option value="runelite">RuneLite</option>
     <option value="official">Official client</option>
   </select>
+  <button id="lock-now" hidden title="Lock MultiJag now">🔒 Lock</button>
   <button id="import" title="Import a RuneLite credentials.properties file into encrypted storage">Import credentials</button>
   <button class="primary" id="add">+ Add Jagex account</button>
 </header>
 <div id="update" hidden></div>
+<div id="weak" hidden></div>
 <div id="status"></div>
 <main>
   <div id="accounts"></div>
@@ -89,7 +110,12 @@
     <div class="row">Official <code id="path-official"></code><button data-browse="official">Change</button></div>
     <div class="row">Options <input class="args" id="args-official" data-args="official" spellcheck="false" placeholder="Launch options for the official client"></div>
   </details>
+  <details id="security">
+    <summary>Security</summary>
+    <div id="sec-body"></div>
+  </details>
 </main>
+<div id="lock" class="overlay" hidden></div>
 <footer>
   <span id="version"></span><button id="check-update">Check for updates</button>
   <button class="icon first-icon" data-link="https://account.jagex.com/en-GB/manage" title="Jagex Account Management" aria-label="Jagex Account Management">
@@ -109,9 +135,17 @@
       <path d="M17.7 12.6l3.4-1.8M17.9 15.2l3.6.5M17.1 18.1l3.3 2.4"/>
     </svg>
   </button>
+  <button id="help-btn" class="icon" title="Help and security info" aria-label="Help and security info">
+    <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="var(--gold)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <circle cx="12" cy="12" r="9.5" fill="rgba(224,176,76,.22)"/>
+      <path d="M9.2 9.4a2.9 2.9 0 1 1 4.3 2.5c-1 .6-1.5 1.2-1.5 2.2"/>
+      <circle cx="12" cy="17.4" r=".7" fill="var(--gold)"/>
+    </svg>
+  </button>
 </footer>
 <div id="tip" role="tooltip"></div>
 <script src="api.js"></script>
+<script src="security.js"></script>
 <script src="ui.js"></script>
 </body>
 </html>
