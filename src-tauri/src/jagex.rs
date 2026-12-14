@@ -47,6 +47,9 @@ pub struct Character {
     /// Starred by the user: shown in the Favourites group at the top of the list.
     #[serde(default)]
     pub favorite: bool,
+    /// User-chosen label shown instead of the in-game display name.
+    #[serde(default)]
+    pub nickname: Option<String>,
     /// Per-client launch options for this character (client id -> options). When non-empty for
     /// the client being launched, these replace the global options for that client.
     #[serde(default)]

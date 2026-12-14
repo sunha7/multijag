@@ -39,6 +39,9 @@ Then check the result, e.g. `findstr /m /i <you> src-tauri\target\release\multij
 - Each account lists its characters. **Play** starts RuneLite or the official client (dropdown at
   the top) with that character's `JX_SESSION_ID` / `JX_CHARACTER_ID` / `JX_DISPLAY_NAME`. Run as many
   clients at once as you like.
+- **Launch groups**: create as many groups as you like (**+ New group**; the cards sit at the top, and can be reordered with the arrows). Each group starts several characters with one click, in your chosen order with a pause between each (default 3 s). Each member can have its own options for the group, there are group-wide options, and each can have a window position/size (X, Y, width, height; use *Capture* on a running client to read its current spot). When launched through a group, the first non-blank options are used: the member's options in that group, then the group's, then the character's own (the ⚙ ones), then the global ones. Blank fields fall through to the next level, and the options are not merged (only the first non-blank set applies). The Play button keeps using the character's own, then global options. A member that fails to start is reported, and the rest carry on. *Launch all* in Favourites starts every favourite the same way (no positions). Window positioning is Windows-only and best-effort.
+- The ✎ button next to an account or character sets a **nickname** (up to 40 characters). It is shown
+  instead of the real name, which stays visible beside it in grey. Clear it to go back.
 - Client paths are auto-detected where possible; change them under *Client paths*. On Linux, point
   RuneLite at an AppImage or `runelite` binary (Flatpak can't receive the session variables). The
   official client only exists on Windows.

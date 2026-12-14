@@ -33,7 +33,15 @@ function passwordDialog({ title, note, fields, okLabel, validate }) {
     const dlg = el('dialog', { class: 'pwdlg' });
     const err = el('div', { class: 'note', style: 'color:var(--red);min-height:16px;margin:6px 0' });
     const inputs = fields.map((f) =>
-      el('input', { class: 'args', type: 'password', placeholder: f.label, 'aria-label': f.label, autocomplete: f.current ? 'current-password' : 'new-password' }));
+      el('input', {
+        class: 'args',
+        type: f.type || 'password',
+        placeholder: f.label,
+        'aria-label': f.label,
+        autocomplete: f.type === 'text' ? 'off' : f.current ? 'current-password' : 'new-password',
+        ...(f.max ? { maxlength: String(f.max) } : {}),
+      }));
+    fields.forEach((f, i) => { if (f.value) inputs[i].value = f.value; });
     const cancel = el('button', { type: 'button' }, 'Cancel');
     const ok = el('button', { type: 'submit', class: 'primary' }, okLabel);
     const form = el('form', {},
@@ -63,7 +71,19 @@ function passwordDialog({ title, note, fields, okLabel, validate }) {
     document.body.append(dlg);
     dlg.showModal();
     inputs[0].focus();
+    if (fields[0].type === 'text') inputs[0].select();
   });
+}
+
+// Asks for a nickname (blank clears it). Resolves with the new text, or null if cancelled.
+async function nicknameDialog(title, current, realName) {
+  const r = await passwordDialog({
+    title,
+    note: realName ? `Shown instead of "${realName}" in the list. Leave it blank to go back to the original name.` : 'Leave it blank to remove the nickname.',
+    fields: [{ key: 'nick', label: 'Nickname', type: 'text', value: current || '', max: 40 }],
+    okLabel: 'Save',
+  });
+  return r ? r.nick : null;
 }
 
 const PW_RULES = (v) => (v.pw.length < 8 ? 'Use at least 8 characters' : v.pw !== v.pw2 ? "The passwords don't match" : null);
@@ -228,7 +248,8 @@ function openHelp(scrollTo) {
         [b('Or import credentials. '), 'If you already have RuneLite credentials.properties files, "Import credentials" adds them (they appear under "Imported credentials") and offers to delete the plain-text originals. An imported session cannot be renewed: when it expires, import a fresh file.'],
         [b('Choose a client '), 'with the dropdown at the top (RuneLite or the official client). Paths live under "Client paths".'],
         [b('Press Play '), 'on a character. You can run several at once.'],
-        [b('Organise. '), '\u2606 favourites a character and pins it to \u2605 Favourites at the top (it also stays in its account). The eye hides it, and the \u2630 handle drags to reorder.'],
+        [b('Organise. '), '\u2606 favourites a character and pins it to \u2605 Favourites at the top (it also stays in its account). The eye hides it, and the \u2630 handle drags to reorder. The \u270E button gives an account or character a nickname, shown instead of its real name (clear it to go back).'],
+        [b('Launch groups. '), '"+ New group" makes a launch group (as many as you like, shown at the top): pick its members, their order, options and window positions under Edit, then \u25B6 Launch starts them all, one after another. In the group, a member\'s options win, then the group\'s, then the character\'s own, then the global ones. The Play button ignores the group. "Launch all" in Favourites starts every favourite. If one fails to start, the rest still go and you get an alert. Window positions are applied on Windows only.'],
         [b('Launch options. '), 'Under "Client paths", Options applies to every character (for example --debug). The \u2699 button on a character sets its own, which replace the global ones for that character. Leave it blank to use the global ones.'],
       )),
     sec('help-security', 'How your logins are protected',

@@ -1,7 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod group;
 mod jagex;
 mod store;
+mod winpos;
 
 use std::{
     collections::HashMap,
@@ -14,6 +16,7 @@ use std::{
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
+use group::{first_nonblank, LaunchGroup, WindowPos};
 use jagex::Character;
 use store::{
     b64, derive_key, has_secrets, keychain_delete, keychain_write, make_check, new_salt, open_vault, password_key, random_key,
@@ -46,6 +49,25 @@ struct AppState {
     vault: Mutex<Vault>,
     dir: PathBuf,
     running: Mutex<HashMap<u32, RunningView>>,
+    /// Progress of a group / favourites launch while one is in flight.
+    batch: Mutex<Option<BatchView>>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct BatchView {
+    label: String,
+    done: usize,
+    total: usize,
+    current: Option<String>,
+}
+
+/// Outcome of a group / favourites launch.
+#[derive(Serialize, Default)]
+struct BatchResult {
+    launched: usize,
+    already_running: usize,
+    failures: Vec<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -62,6 +84,7 @@ struct RunningView {
 struct AccountView {
     id: String,
     name: String,
+    nickname: Option<String>,
     imported: bool,
     characters: Vec<Character>,
 }
@@ -74,6 +97,10 @@ struct View {
     accounts: Vec<AccountView>,
     running: Vec<RunningView>,
     vault: VaultView,
+    groups: Vec<LaunchGroup>,
+    batch: Option<BatchView>,
+    /// Whether windows can be positioned on this OS.
+    positioning: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -112,10 +139,13 @@ fn view(st: &AppState) -> View {
             store
                 .accounts
                 .iter()
-                .map(|a| AccountView { id: a.id.clone(), name: a.name.clone(), imported: a.imported, characters: a.characters.clone() })
+                .map(|a| AccountView { id: a.id.clone(), name: a.name.clone(), nickname: a.nickname.clone(), imported: a.imported, characters: a.characters.clone() })
                 .collect()
         },
         running: st.running.lock().unwrap().values().cloned().collect(),
+        groups: if status == "ready" { store.groups.clone() } else { vec![] },
+        batch: st.batch.lock().unwrap().clone(),
+        positioning: winpos::SUPPORTED,
         vault: VaultView {
             status,
             mode: store.security.mode,
@@ -148,6 +178,7 @@ fn with_account<T>(st: &AppState, id: &str, f: impl FnOnce(&mut Account) -> T) -
     let mut store = st.store.lock().unwrap();
     let acct = store.accounts.iter_mut().find(|a| a.id == id).ok_or("Unknown account")?;
     let out = f(acct);
+    store.prune_group();
     store.save(&st.dir);
     Ok(out)
 }
@@ -224,6 +255,7 @@ async fn add_account(app: AppHandle) -> Result<(), String> {
                     characters: vec![],
                     secrets: sealed,
                     imported: false,
+                    nickname: None,
                 });
             }
             store.save(&st.dir);
@@ -260,6 +292,7 @@ async fn refresh_characters(app: AppHandle, id: String) -> Result<(), String> {
         for c in &mut characters {
             c.hidden = a.characters.iter().any(|o| o.account_id == c.account_id && o.hidden);
             c.favorite = a.characters.iter().any(|o| o.account_id == c.account_id && o.favorite);
+            c.nickname = a.characters.iter().find(|o| o.account_id == c.account_id).and_then(|o| o.nickname.clone());
             // Keep per-character launch options across refreshes.
             c.args = a.characters.iter().find(|o| o.account_id == c.account_id).map(|o| o.args.clone()).unwrap_or_default();
         }
@@ -277,14 +310,22 @@ fn remove_account(app: AppHandle, id: String) {
         if let Some(pos) = store.accounts.iter().position(|a| a.id == id) {
             let acct = store.accounts.remove(pos);
             remove_webview_data(&st, &acct.partition);
+            store.prune_group();
             store.save(&st.dir);
         }
     }
     emit(&app);
 }
 
+/// Play button: the character's own options, else the client's global options.
 #[tauri::command]
 async fn launch(app: AppHandle, id: String, character_id: String) -> Result<(), String> {
+    launch_inner(&app, &id, &character_id, None, None).await.map(|_| ())
+}
+
+/// Starts one client. `args_override` (already resolved) replaces the normal character -> global
+/// choice; `pos` asks for the window to be moved once it appears. Returns the process id.
+async fn launch_inner(app: &AppHandle, id: &str, character_id: &str, args_override: Option<String>, pos: Option<WindowPos>) -> Result<u32, String> {
     let st = app.state::<AppState>();
     let (character, exe, extra_args) = {
         let store = st.store.lock().unwrap();
@@ -297,23 +338,23 @@ async fn launch(app: AppHandle, id: String, character_id: String) -> Result<(), 
             .ok_or("Unknown character; try refreshing")?;
         let exe = store.settings.paths.get(&store.settings.client).cloned().unwrap_or_default();
         let client = &store.settings.client;
-        let extra = pick_args(character.args.get(client), store.settings.args.get(client));
+        let extra = args_override.unwrap_or_else(|| pick_args(character.args.get(client), store.settings.args.get(client)));
         (character, exe, split_args(&extra))
     };
     if exe.is_empty() || !Path::new(&exe).exists() {
         return Err(format!("Game client not found{}. Set it under Client paths.", if exe.is_empty() { String::new() } else { format!(": {exe}") }));
     }
 
-    let (sid, cred_env) = if with_account(&st, &id, |a| a.imported)? {
+    let (sid, cred_env) = if with_account(&st, id, |a| a.imported)? {
         // Imported characters carry a fixed session: use it while valid, never try to renew.
-        let env = read_secrets(&st, &id)?.imported.get(&character_id).cloned().unwrap_or_default();
+        let env = read_secrets(&st, id)?.imported.get(character_id).cloned().unwrap_or_default();
         let sid = env.get("JX_SESSION_ID").cloned().unwrap_or_default();
         if sid.is_empty() || !jagex::is_session_valid(&sid).await {
             return Err("This imported session has expired. Remove this character and import a fresh credentials.properties file.".into());
         }
         (sid, env)
     } else {
-        (ensure_session(&app, &id).await?, HashMap::new())
+        (ensure_session(app, id).await?, HashMap::new())
     };
     let mut cmd = Command::new(&exe);
     cmd.args(&extra_args)
@@ -342,12 +383,15 @@ async fn launch(app: AppHandle, id: String, character_id: String) -> Result<(), 
         pid,
         RunningView {
             pid,
-            account_id: id,
-            character_id,
+            account_id: id.to_string(),
+            character_id: character_id.to_string(),
             name: character.display_name.unwrap_or(character.account_id),
         },
     );
-    emit(&app);
+    emit(app);
+    if let Some(p) = pos {
+        winpos::place_when_ready(pid, p);
+    }
 
     let app2 = app.clone();
     std::thread::spawn(move || {
@@ -355,7 +399,202 @@ async fn launch(app: AppHandle, id: String, character_id: String) -> Result<(), 
         app2.state::<AppState>().running.lock().unwrap().remove(&pid);
         emit(&app2);
     });
+    Ok(pid)
+}
+
+// ---- group / batch launching ----
+
+/// One planned start in a batch.
+struct Planned {
+    account_id: String,
+    character_id: String,
+    label: String,
+    args: String,
+    pos: Option<WindowPos>,
+}
+
+fn character_label(c: &Character) -> String {
+    c.nickname.clone().or_else(|| c.display_name.clone()).unwrap_or_else(|| c.account_id.clone())
+}
+
+/// Group launch: member's group options, then the group's, then the character's own, then global.
+fn plan_group(store: &Store, g: &LaunchGroup) -> Vec<Planned> {
+    let client = &store.settings.client;
+    g.members
+        .iter()
+        .filter_map(|m| {
+            let c = store.accounts.iter().find(|a| a.id == m.account_id)?.characters.iter().find(|c| c.account_id == m.character_id)?;
+            let args = first_nonblank(&[m.args.get(client), g.args.get(client), c.args.get(client), store.settings.args.get(client)]);
+            Some(Planned { account_id: m.account_id.clone(), character_id: m.character_id.clone(), label: character_label(c), args, pos: m.pos })
+        })
+        .collect()
+}
+
+/// Favourites launch: every starred character in list order, with its normal (Play button) options.
+fn plan_favourites(store: &Store) -> Vec<Planned> {
+    let client = &store.settings.client;
+    store
+        .accounts
+        .iter()
+        .flat_map(|a| a.characters.iter().filter(|c| c.favorite).map(move |c| (a, c)))
+        .map(|(a, c)| Planned {
+            account_id: a.id.clone(),
+            character_id: c.account_id.clone(),
+            label: character_label(c),
+            args: pick_args(c.args.get(client), store.settings.args.get(client)),
+            pos: None,
+        })
+        .collect()
+}
+
+/// Starts the plan one by one, pausing between members. A failure never stops the rest; all
+/// failures are collected, shown in a dialog and returned to the UI.
+async fn run_batch(app: &AppHandle, label: &str, plan: Vec<Planned>, delay_secs: u32) -> Result<BatchResult, String> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    let st = app.state::<AppState>();
+    key(&st)?; // locked: refuse
+    if plan.is_empty() {
+        return Err(format!("{label} has nobody to launch."));
+    }
+    {
+        let mut b = st.batch.lock().unwrap();
+        if b.is_some() {
+            return Err("A group launch is already in progress.".into());
+        }
+        *b = Some(BatchView { label: label.to_string(), done: 0, total: plan.len(), current: None });
+    }
+    emit(app);
+
+    let mut result = BatchResult::default();
+    let total = plan.len();
+    for (i, p) in plan.into_iter().enumerate() {
+        let running = st.running.lock().unwrap().values().any(|r| r.character_id == p.character_id);
+        if let Some(b) = st.batch.lock().unwrap().as_mut() {
+            b.current = Some(p.label.clone());
+        }
+        emit(app);
+        if running {
+            result.already_running += 1;
+        } else {
+            match launch_inner(app, &p.account_id, &p.character_id, Some(p.args), p.pos).await {
+                Ok(_) => result.launched += 1,
+                Err(e) => result.failures.push(format!("{}: {e}", p.label)),
+            }
+        }
+        if let Some(b) = st.batch.lock().unwrap().as_mut() {
+            b.done = i + 1;
+        }
+        emit(app);
+        if i + 1 < total && delay_secs > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(delay_secs as u64)).await;
+        }
+    }
+    *st.batch.lock().unwrap() = None;
+    emit(app);
+
+    if !result.failures.is_empty() {
+        app.dialog()
+            .message(format!(
+                "{label}: started {} of {total}. The rest carried on, but these failed:\n\n{}",
+                result.launched,
+                result.failures.iter().map(|f| format!("  \u{2022} {f}")).collect::<Vec<_>>().join("\n")
+            ))
+            .title("Some clients didn't start")
+            .kind(MessageDialogKind::Warning)
+            .show(|_| {});
+    }
+    Ok(result)
+}
+
+#[tauri::command]
+async fn launch_group(app: AppHandle, id: String) -> Result<BatchResult, String> {
+    let (plan, name, delay) = {
+        let st = app.state::<AppState>();
+        let store = st.store.lock().unwrap();
+        let g = store.groups.iter().find(|g| g.id == id).ok_or("That group no longer exists.")?;
+        (plan_group(&store, g), g.name.clone(), g.delay_secs)
+    };
+    run_batch(&app, &name, plan, delay).await
+}
+
+#[tauri::command]
+async fn launch_favourites(app: AppHandle) -> Result<BatchResult, String> {
+    let (plan, delay) = {
+        let st = app.state::<AppState>();
+        let store = st.store.lock().unwrap();
+        (plan_favourites(&store), FAVOURITES_DELAY_SECS)
+    };
+    run_batch(&app, "Favourites", plan, delay).await
+}
+
+/// Pause between favourites when using "Launch all".
+const FAVOURITES_DELAY_SECS: u32 = 3;
+const MAX_GROUPS: usize = 30;
+
+/// Creates (empty id) or updates a group with what the editor sent (tidied up first).
+#[tauri::command]
+fn save_group(app: AppHandle, group: LaunchGroup) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    key(&st)?;
+    {
+        let mut store = st.store.lock().unwrap();
+        let mut g = group.sanitize();
+        match store.groups.iter().position(|x| !g.id.is_empty() && x.id == g.id) {
+            Some(i) => store.groups[i] = g,
+            None => {
+                if store.groups.len() >= MAX_GROUPS {
+                    return Err(format!("You can have at most {MAX_GROUPS} groups."));
+                }
+                g.id = uuid::Uuid::new_v4().to_string();
+                store.groups.push(g);
+            }
+        }
+        store.prune_group();
+        store.save(&st.dir);
+    }
+    emit(&app);
     Ok(())
+}
+
+#[tauri::command]
+fn delete_group(app: AppHandle, id: String) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    key(&st)?;
+    {
+        let mut store = st.store.lock().unwrap();
+        store.groups.retain(|g| g.id != id);
+        store.save(&st.dir);
+    }
+    emit(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn reorder_groups(app: AppHandle, ids: Vec<String>) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    key(&st)?;
+    {
+        let mut store = st.store.lock().unwrap();
+        store.groups.sort_by_key(|g| ids.iter().position(|i| *i == g.id).unwrap_or(usize::MAX));
+        store.save(&st.dir);
+    }
+    emit(&app);
+    Ok(())
+}
+
+/// Reads where a running client's window currently is (Windows only).
+#[tauri::command]
+fn capture_window_pos(app: AppHandle, character_id: String) -> Result<WindowPos, String> {
+    let st = app.state::<AppState>();
+    let pid = st
+        .running
+        .lock()
+        .unwrap()
+        .values()
+        .find(|r| r.character_id == character_id)
+        .map(|r| r.pid)
+        .ok_or("That character isn't running. Launch it first, move its window, then capture.")?;
+    winpos::capture(pid)
 }
 
 #[tauri::command]
@@ -387,6 +626,32 @@ fn set_hidden(app: AppHandle, id: String, character_id: String, hidden: bool) ->
             c.hidden = hidden;
         }
     })?;
+    emit(&app);
+    Ok(())
+}
+
+/// Trims a nickname and caps it at 40 characters; blank means "no nickname".
+fn clean_nickname(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() { None } else { Some(t.chars().take(40).collect()) }
+}
+
+#[tauri::command]
+fn set_character_nickname(app: AppHandle, id: String, character_id: String, nickname: String) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    with_account(&st, &id, |a| {
+        if let Some(c) = a.characters.iter_mut().find(|c| c.account_id == character_id) {
+            c.nickname = clean_nickname(&nickname);
+        }
+    })?;
+    emit(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn set_account_nickname(app: AppHandle, id: String, nickname: String) -> Result<(), String> {
+    let st = app.state::<AppState>();
+    with_account(&st, &id, |a| a.nickname = clean_nickname(&nickname))?;
     emit(&app);
     Ok(())
 }
@@ -546,6 +811,7 @@ fn add_imported(store: &mut Store, key: &[u8; 32], items: Vec<(Character, HashMa
                 characters: vec![],
                 secrets: None,
                 imported: true,
+                nickname: None,
             });
             store.accounts.len() - 1
         }
@@ -605,6 +871,7 @@ fn remove_imported_character(app: AppHandle, character_id: String) -> Result<(),
                 secrets.imported.remove(&character_id);
                 acct.secrets = Some(seal(&k, &secrets));
             }
+            store.prune_group();
             store.save(&st.dir);
         }
     }
@@ -660,6 +927,7 @@ async fn import_credentials(app: AppHandle) -> Result<(), String> {
                     display_name: c.display_name,
                     hidden: false,
                     favorite: false,
+                    nickname: None,
                     args: HashMap::new(),
                     extra: Default::default(),
                 };
@@ -973,6 +1241,7 @@ fn main() {
                 store: Mutex::new(store),
                 dir,
                 running: Mutex::new(HashMap::new()),
+                batch: Mutex::new(None),
             });
             #[cfg(debug_assertions)]
             if let Ok(base) = std::env::var("MULTIJAG_CAPTURE_TEST") {
@@ -986,10 +1255,18 @@ fn main() {
             remove_account,
             refresh_characters,
             launch,
+            launch_group,
+            launch_favourites,
+            save_group,
+            delete_group,
+            reorder_groups,
+            capture_window_pos,
             reorder_accounts,
             reorder_characters,
             set_hidden,
             set_favorite,
+            set_character_nickname,
+            set_account_nickname,
             check_update,
             open_link,
             set_client,
@@ -1012,19 +1289,19 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_imported, migrate_legacy_imported, parse_credentials, pick_args, split_args};
+    use super::{plan_favourites, plan_group, clean_nickname, add_imported, migrate_legacy_imported, parse_credentials, pick_args, split_args};
     use crate::jagex::Character;
     use crate::store::{seal, unseal, Account, Secrets, Settings, Store};
     use std::collections::HashMap;
 
     fn chr(id: &str, name: &str) -> Character {
-        Character { account_id: id.into(), display_name: Some(name.into()), hidden: false, favorite: false, args: HashMap::new(), extra: Default::default() }
+        Character { account_id: id.into(), display_name: Some(name.into()), hidden: false, favorite: false, nickname: None, args: HashMap::new(), extra: Default::default() }
     }
     fn env(sid: &str) -> HashMap<String, String> {
         HashMap::from([("JX_SESSION_ID".to_string(), sid.to_string())])
     }
     fn empty_store() -> Store {
-        Store { settings: Settings { client: "runelite".into(), paths: HashMap::new(), args: HashMap::new() }, accounts: vec![], security: Security::default() }
+        Store { settings: Settings { client: "runelite".into(), paths: HashMap::new(), args: HashMap::new() }, accounts: vec![], security: Security::default(), groups: vec![] }
     }
 
     use crate::store::{decide, derive_key, key_matches, make_check, password_key, rekey, Decision, KeyMode, Security};
@@ -1032,7 +1309,7 @@ mod tests {
     fn store_with_secret(key: &[u8; 32]) -> Store {
         let mut st = empty_store();
         let secrets = Secrets { cred_env: env("s"), ..Default::default() };
-        st.accounts.push(Account { id: "a".into(), name: "a".into(), partition: String::new(), characters: vec![], secrets: Some(seal(key, &secrets)), imported: false });
+        st.accounts.push(Account { id: "a".into(), name: "a".into(), partition: String::new(), characters: vec![], secrets: Some(seal(key, &secrets)), imported: false, nickname: None });
         st
     }
 
@@ -1075,6 +1352,15 @@ mod tests {
         assert!(matches!(decide(Ok(None), Some([9u8; 32]), &st), Decision::Problem(_)));
     }
 
+    #[test]
+    fn nicknames_are_trimmed_and_capped() {
+        assert_eq!(clean_nickname("  Main  ").as_deref(), Some("Main"));
+        assert_eq!(clean_nickname("   "), None);
+        assert_eq!(clean_nickname(""), None);
+        assert_eq!(clean_nickname(&"x".repeat(100)).unwrap().chars().count(), 40);
+        assert_eq!(clean_nickname("Ünï😀").as_deref(), Some("Ünï😀")); // counts characters, not bytes
+    }
+
     // --- master password ---
 
     #[test]
@@ -1112,9 +1398,9 @@ mod tests {
         // Two legacy one-account-per-file imports plus a normal account.
         for (id, sid) in [("1", "s1"), ("2", "s2")] {
             let secrets = Secrets { cred_env: env(sid), ..Default::default() };
-            st.accounts.push(Account { id: format!("cred-{id}"), name: id.into(), partition: String::new(), characters: vec![chr(id, id)], secrets: Some(seal(&key, &secrets)), imported: true });
+            st.accounts.push(Account { id: format!("cred-{id}"), name: id.into(), partition: String::new(), characters: vec![chr(id, id)], secrets: Some(seal(&key, &secrets)), imported: true, nickname: None });
         }
-        st.accounts.push(Account { id: "normal".into(), name: "n".into(), partition: "p".into(), characters: vec![], secrets: None, imported: false });
+        st.accounts.push(Account { id: "normal".into(), name: "n".into(), partition: "p".into(), characters: vec![], secrets: None, imported: false, nickname: None });
         assert!(migrate_legacy_imported(&mut st, &key));
         assert_eq!(st.accounts.len(), 2);
         let g = st.accounts.iter().find(|a| a.id == "imported").unwrap();
@@ -1126,10 +1412,12 @@ mod tests {
 
         // Re-import swaps the session but keeps the character's settings.
         st.accounts.iter_mut().find(|a| a.id == "imported").unwrap().characters[0].hidden = true;
+        st.accounts.iter_mut().find(|a| a.id == "imported").unwrap().characters[0].nickname = Some("Nick".into());
         add_imported(&mut st, &key, vec![(chr("1", "One"), env("fresh"))]);
         let g = st.accounts.iter().find(|a| a.id == "imported").unwrap();
         assert_eq!(g.characters.len(), 2);
         assert!(g.characters[0].hidden);
+        assert_eq!(g.characters[0].nickname.as_deref(), Some("Nick")); // re-import keeps the nickname
         assert_eq!(g.characters[0].display_name.as_deref(), Some("One"));
         assert_eq!(unseal(&key, g.secrets.as_ref().unwrap()).unwrap().imported["1"]["JX_SESSION_ID"], "fresh");
     }
@@ -1166,5 +1454,58 @@ mod tests {
         assert_eq!(split_args(r#"--profile "My Alt" --safe-mode"#), vec!["--profile", "My Alt", "--safe-mode"]);
         assert_eq!(split_args("--profile 'a b'"), vec!["--profile", "a b"]);
         assert_eq!(split_args(r#"--x """#), vec!["--x", ""]);
+    }
+
+    fn planning_store() -> Store {
+        use crate::group::{GroupMember, LaunchGroup};
+        let mut store = empty_store();
+        store.settings.args.insert("runelite".into(), "GLOBAL".into());
+        let mut a = Account { id: "a".into(), name: "A".into(), partition: "p".into(), characters: vec![chr("c1", "One"), chr("c2", "Two"), chr("c3", "Three")], secrets: None, imported: false, nickname: None };
+        a.characters[0].args.insert("runelite".into(), "OWN1".into());
+        a.characters[1].favorite = true;
+        a.characters[2].favorite = true;
+        a.characters[2].nickname = Some("Nick".into());
+        store.accounts.push(a);
+        let mem = |c: &str, o: Option<&str>| GroupMember { account_id: "a".into(), character_id: c.into(), args: o.map(|v| HashMap::from([("runelite".to_string(), v.to_string())])).unwrap_or_default(), pos: None };
+        let mut g = LaunchGroup::default();
+        g.members = vec![mem("c3", Some("MEM3")), mem("zzz", None), mem("c1", None), mem("c2", None)];
+        g.args.insert("runelite".into(), "GROUP".into());
+        store.groups.push(g);
+        store
+    }
+
+    #[test]
+    fn group_options_chain_and_order() {
+        let mut store = planning_store();
+        let plan = plan_group(&store, &store.groups[0]);
+        let got: Vec<_> = plan.iter().map(|p| (p.character_id.as_str(), p.args.as_str(), p.label.as_str())).collect();
+        // custom order kept, unknown member skipped, member > group > character > global
+        assert_eq!(got, vec![("c3", "MEM3", "Nick"), ("c1", "GROUP", "One"), ("c2", "GROUP", "Two")]);
+        // without group options the character's own, then global, apply
+        store.groups[0].args.clear();
+        let got: Vec<_> = plan_group(&store, &store.groups[0]).iter().map(|p| p.args.clone()).collect();
+        assert_eq!(got, vec!["MEM3", "OWN1", "GLOBAL"]);
+    }
+
+    #[test]
+    fn favourites_use_play_button_options() {
+        let plan = plan_favourites(&planning_store());
+        let got: Vec<_> = plan.iter().map(|p| (p.character_id.as_str(), p.args.as_str())).collect();
+        assert_eq!(got, vec![("c2", "GLOBAL"), ("c3", "GLOBAL")]);
+    }
+
+    #[test]
+    fn single_group_from_0_4_0_is_carried_over_and_ids_assigned() {
+        let dir = std::env::temp_dir().join(format!("multijag-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("accounts.json"), r#"{"accounts":[],"group":{"name":"Old","delaySecs":2,"members":[{"accountId":"a","characterId":"c"}]}}"#).unwrap();
+        let store = Store::load(&dir);
+        assert_eq!(store.groups.len(), 1);
+        assert_eq!(store.groups[0].name, "Old");
+        assert!(!store.groups[0].id.is_empty());
+        store.save(&dir);
+        let again = Store::load(&dir);
+        assert_eq!(again.groups[0].id, store.groups[0].id);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

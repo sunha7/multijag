@@ -137,7 +137,7 @@ function charRows(state, a, c, fav) {
   const n = state.running.filter((r) => r.accountId === a.id && r.characterId === c.accountId).length;
   const m = membershipOf(c);
   const launchBtn = el('button', { class: 'primary' }, 'Play');
-  launchBtn.addEventListener('click', () => run(`Launching ${c.displayName || 'character'}…`, () => api.launch(a.id, c.accountId), launchBtn));
+  launchBtn.addEventListener('click', () => run(`Launching ${c.nickname || c.displayName || 'character'}…`, () => api.launch(a.id, c.accountId), launchBtn));
   let rmBtn = '';
   if (a.imported && !fav) {
     rmBtn = el('button', { class: 'eye danger', title: 'Remove this imported character', style: 'color:var(--muted)' }, '✕');
@@ -170,6 +170,11 @@ function charRows(state, a, c, fav) {
     title: c.favorite ? 'Remove from favourites' : 'Add to favourites',
   }, c.favorite ? '★' : '☆');
   starBtn.addEventListener('click', () => run('', () => api.setFavorite(a.id, c.accountId, !c.favorite), starBtn));
+  const nickBtn = el('button', { class: 'eye', style: 'color:var(--muted)', title: c.nickname ? 'Edit nickname' : 'Set a nickname' }, '✎');
+  nickBtn.addEventListener('click', async () => {
+    const v = await nicknameDialog('Character nickname', c.nickname, c.displayName);
+    if (v !== null) run('', () => api.setCharacterNickname(a.id, c.accountId, v));
+  });
   const rowGrip = fav ? '' : el('span', { class: 'grip', title: 'Drag to reorder' }, '☰');
   let hideBtn = '';
   if (!fav) {
@@ -179,8 +184,10 @@ function charRows(state, a, c, fav) {
   const row = el('div', { class: c.hidden ? 'char is-hidden' : 'char' },
       rowGrip,
       hideBtn,
-      el('span', { class: 'char-name' }, c.displayName || el('span', { class: 'muted' }, '(no name set)')),
-      fav ? el('span', { class: 'muted small' }, a.name) : '',
+      el('span', { class: 'char-name' }, c.nickname || c.displayName || el('span', { class: 'muted' }, '(no name set)')),
+      c.nickname && c.displayName ? el('span', { class: 'muted small', title: 'In-game name' }, c.displayName) : '',
+      nickBtn,
+      fav ? el('span', { class: 'muted small' }, a.nickname || a.name) : '',
       el('span', { class: m.member ? 'member' : 'muted small' }, m.text),
       n ? el('span', { class: 'badge' }, `● running${n > 1 ? ` ×${n}` : ''}`) : '',
       rmBtn,
@@ -224,13 +231,15 @@ function render(state) {
     list.append(el('div', { class: 'empty' }, 'No accounts yet. Add a Jagex account to get started.'));
     return;
   }
+  list.append(...renderGroups(state));
   // Favourited characters from every account, grouped at the top (they also stay in their account).
   const favs = state.accounts.flatMap((a) => a.characters.filter((c) => c.favorite && !c.hidden).map((c) => ({ a, c })));
   if (favs.length) {
     const fhead = el('div', { class: 'acct-head', role: 'button', tabindex: '0' },
       el('span', { class: 'chevron' }, '▾'),
       el('span', { class: 'acct-name' }, '★ Favourites'),
-      el('span', { class: 'muted count' }, `${favs.length} char${favs.length === 1 ? '' : 's'}`));
+      el('span', { class: 'muted count' }, `${favs.length} char${favs.length === 1 ? '' : 's'}`),
+      launchFavouritesButton(state));
     const fcard = el('div', { class: collapsed.has('__favs') ? 'acct collapsed' : 'acct' }, fhead);
     const ftoggle = (e) => {
       if (e.target.closest('button')) return;
@@ -277,12 +286,19 @@ function render(state) {
       });
     }
 
+    const acctNickBtn = el('button', { class: 'eye', style: 'color:var(--muted)', title: a.nickname ? 'Edit nickname' : 'Set a nickname' }, '✎');
+    acctNickBtn.addEventListener('click', async () => {
+      const v = await nicknameDialog('Account nickname', a.nickname, a.name);
+      if (v !== null) run('', () => api.setAccountNickname(a.id, v));
+    });
     const playing = state.running.filter((r) => r.accountId === a.id).length;
     const grip = el('span', { class: 'grip', title: 'Drag to reorder' }, '☰');
     const head = el('div', { class: 'acct-head', role: 'button', tabindex: '0' },
       grip,
       el('span', { class: 'chevron' }, '▾'),
-      el('span', { class: 'acct-name' }, a.name),
+      el('span', { class: 'acct-name' }, a.nickname || a.name),
+      a.nickname ? el('span', { class: 'muted small', title: 'Account name' }, a.name) : '',
+      acctNickBtn,
       el('span', { class: 'muted count' }, `${visible.length} char${visible.length === 1 ? '' : 's'}`),
       playing ? el('span', { class: 'badge' }, `● ${playing}`) : '',
       revealBtn, refreshBtn, removeBtn);

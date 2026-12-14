@@ -14,6 +14,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
+use crate::group::LaunchGroup;
 use crate::jagex::{Character, Tokens};
 
 #[derive(Serialize, Deserialize, Clone, Default)]
@@ -44,6 +45,9 @@ pub struct Account {
     /// fixed session and cannot be refreshed; re-import a fresh file when it expires.
     #[serde(default)]
     pub imported: bool,
+    /// User-chosen label shown instead of `name` (which stays visible beside it).
+    #[serde(default)]
+    pub nickname: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -59,10 +63,16 @@ pub struct Store {
     pub settings: Settings,
     pub accounts: Vec<Account>,
     pub security: Security,
+    pub groups: Vec<LaunchGroup>,
 }
 
 #[derive(Deserialize, Default)]
 struct StoreFile {
+    #[serde(default)]
+    groups: Vec<LaunchGroup>,
+    /// 0.4.0 kept a single group here; it is carried over into `groups` on load.
+    #[serde(default)]
+    group: Option<LaunchGroup>,
     settings: Option<Settings>,
     #[serde(default)]
     security: Security,
@@ -121,12 +131,23 @@ impl Store {
                 }
             }
         }
-        Store { settings: Settings { client, paths, args }, accounts: file.accounts, security: file.security }
+        let mut groups = file.groups;
+        if let Some(old) = file.group {
+            if groups.is_empty() && !old.members.is_empty() {
+                groups.push(old);
+            }
+        }
+        for g in &mut groups {
+            if g.id.is_empty() {
+                g.id = uuid::Uuid::new_v4().to_string();
+            }
+        }
+        Store { settings: Settings { client, paths, args }, accounts: file.accounts, security: file.security, groups }
     }
 
     /// Writes accounts.json via a temp file + rename so a crash can't leave a half-written file.
     pub fn try_save(&self, dir: &Path) -> std::io::Result<()> {
-        let json = serde_json::json!({ "settings": self.settings, "accounts": self.accounts, "security": self.security });
+        let json = serde_json::json!({ "settings": self.settings, "accounts": self.accounts, "security": self.security, "groups": self.groups });
         fs::create_dir_all(dir)?;
         let tmp = dir.join("accounts.json.tmp");
         fs::write(&tmp, serde_json::to_string_pretty(&json).unwrap_or_default())?;
@@ -134,6 +155,14 @@ impl Store {
     }
 
     /// Best-effort save for ordinary changes. Security changes use `try_save` and check the result.
+    /// Drops group members whose account or character has been removed.
+    pub fn prune_group(&mut self) {
+        let accounts = &self.accounts;
+        for g in &mut self.groups {
+            g.prune(|a, c| accounts.iter().any(|x| x.id == a && x.characters.iter().any(|ch| ch.account_id == c)));
+        }
+    }
+
     pub fn save(&self, dir: &Path) {
         let _ = self.try_save(dir);
     }
