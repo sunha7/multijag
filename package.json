@@ -4,9 +4,10 @@
   "private": true,
   "description": "OSRS launcher that keeps multiple Jagex accounts signed in at once",
   "scripts": {
-    "dev": "tauri dev",
-    "build": "tauri build"
-  },
+  "tauri": "tauri",
+  "dev": "tauri dev",
+  "build": "tauri build"
+},
   "devDependencies": {
     "@tauri-apps/cli": "^2"
   }
