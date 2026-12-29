@@ -246,7 +246,7 @@ function openHelp(scrollTo) {
       ol(
         [b('Add an account. '), '"+ Add Jagex account" opens Jagex\'s own sign-in window. Each account is kept separate, so adding another does not sign the first one out.'],
         [b('Or import credentials. '), 'If you already have RuneLite credentials.properties files, "Import credentials" adds them (they appear under "Imported credentials") and offers to delete the plain-text originals. An imported session cannot be renewed: when it expires, import a fresh file.'],
-        [b('Choose a client '), 'with the dropdown at the top (RuneLite or the official client). Paths live under "Client paths".'],
+        [b('Choose a client '), 'with the dropdown at the top (RuneLite, the official client, or RuneScape 3, which is experimental). Paths live under "Client paths".'],
         [b('Press Play '), 'on a character. You can run several at once.'],
         [b('Organise. '), '\u2606 favourites a character and pins it to \u2605 Favourites at the top (it also stays in its account). The eye hides it, and the \u2630 handle drags to reorder. The \u270E button gives an account or character a nickname, shown instead of its real name (clear it to go back).'],
         [b('Launch groups. '), '"+ New group" makes a launch group (as many as you like, shown at the top): pick its members, their order, options and window positions under Edit, then \u25B6 Launch starts them all, one after another. In the group, a member\'s options win, then the group\'s, then the character\'s own, then the global ones. The Play button ignores the group. "Launch all" in Favourites starts every favourite. If one fails to start, the rest still go and you get an alert. Window positions are applied on Windows only.'],

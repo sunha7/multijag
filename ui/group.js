@@ -94,7 +94,7 @@ function renderGroups(state) {
 function openGroupEditor(state, existing) {
   if (document.querySelector('dialog.groupdlg')) return;
   const client = state.settings.client;
-  const clientName = client === 'official' ? 'official client' : 'RuneLite';
+  const clientName = clientLabel(client);
   const chars = new Map(allChars(state).map(({ a, c }) => [c.accountId, { a, c }]));
   // Working copy: edited freely, sent only on Save.
   const draft = existing ? JSON.parse(JSON.stringify(existing)) : { id: '', name: 'New group', delaySecs: 3, args: {}, members: [] };

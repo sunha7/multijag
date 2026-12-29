@@ -111,6 +111,7 @@
   <select id="client" title="Game client">
     <option value="runelite">RuneLite</option>
     <option value="official">Official client</option>
+    <option value="rs3">RuneScape 3 (experimental)</option>
   </select>
   <button id="lock-now" hidden title="Lock MultiJag now">🔒 Lock</button>
   <button id="import" title="Import a RuneLite credentials.properties file into encrypted storage">Import credentials</button>
@@ -128,6 +129,9 @@
     <div class="note">RuneLite is a third party client, for more information see the <a href="#" data-link="https://legal.jagex.com/docs/terms/eula#id-5.-other-third-party-services-integration-and-third-party-software-acknowledgments">EULA</a>.</div>
     <div class="row">Official <code id="path-official"></code><button data-browse="official">Change</button></div>
     <div class="row">Options <input class="args" id="args-official" data-args="official" spellcheck="false" placeholder="Launch options for the official client"></div>
+    <div class="row">RuneScape 3 <code id="path-rs3"></code><button data-browse="rs3">Change</button></div>
+    <div class="row">Options <input class="args" id="args-rs3" data-args="rs3" spellcheck="false" placeholder="Launch options for RuneScape 3"></div>
+    <div class="note">RuneScape 3 support is experimental: it starts the RuneScape client with your login the same way as the other clients. The right file is <code>RuneScape.exe</code> in the Jagex Launcher's <code>Games\RuneScape</code> folder (not <code>rs2client.exe</code>); set it if it isn't found.</div>
   </details>
   <details id="security">
     <summary>Security</summary>

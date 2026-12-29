@@ -78,13 +78,20 @@ function el(tag, attrs = {}, ...kids) {
 }
 
 // Member while the RUNESCAPE (shared RS3/OSRS) entry hasn't expired; activeSubscription = auto-renewing.
+// `detail` lists every membership entry Jagex sent (shown on hover), so a wrong status can be diagnosed.
 function membershipOf(c) {
-  const e = (c.membership || []).find((m) => m.gameGroup === 'RUNESCAPE');
-  if (!e) return { member: false, text: 'F2P' };
-  const exp = new Date(e.expirationDate + (/[zZ]|[+-]\d\d:?\d\d$/.test(e.expirationDate) ? '' : 'Z'));
-  const date = exp.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
-  if (exp > new Date()) return { member: true, text: e.activeSubscription ? `Member · renews ${date}` : `Member · until ${date}` };
-  return { member: false, text: `F2P · expired ${date}` };
+  const all = c.membership || [];
+  const when = (e) => new Date(e.expirationDate + (/[zZ]|[+-]\d\d:?\d\d$/.test(e.expirationDate) ? '' : 'Z'));
+  const fmt = (d) => (isNaN(d) ? 'unknown date' : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }));
+  const detail = all.length
+    ? 'Membership data from Jagex: ' + all.map((e) => `${e.gameGroup}: ${e.expirationDate ? 'until ' + fmt(when(e)) : 'no expiry'}${e.activeSubscription ? ' (auto-renews)' : ''}`).join('; ') + '. Press \u21BB on the account to re-check.'
+    : 'Jagex sent no membership entries. Press \u21BB on the account to re-check.';
+  const e = all.find((m) => m.gameGroup === 'RUNESCAPE');
+  if (!e || !e.expirationDate) return { member: false, text: 'F2P', detail };
+  const exp = when(e);
+  const date = fmt(exp);
+  if (exp > new Date()) return { member: true, text: e.activeSubscription ? `Member \u00B7 renews ${date}` : `Member \u00B7 until ${date}`, detail };
+  return { member: false, text: `F2P \u00B7 expired ${date}`, detail };
 }
 
 // ---- drag to reorder (accounts among accounts, characters within their account) ----
@@ -153,7 +160,7 @@ function charRows(state, a, c, fav) {
     });
   }
   const client = state.settings.client;
-  const clientName = client === 'official' ? 'official client' : 'RuneLite';
+  const clientName = clientLabel(client);
   const own = (c.args || {})[client] || '';
   const gear = el('button', {
     class: 'eye',
@@ -188,7 +195,7 @@ function charRows(state, a, c, fav) {
       c.nickname && c.displayName ? el('span', { class: 'muted small', title: 'In-game name' }, c.displayName) : '',
       nickBtn,
       fav ? el('span', { class: 'muted small' }, a.nickname || a.name) : '',
-      el('span', { class: m.member ? 'member' : 'muted small' }, m.text),
+      el('span', { class: m.member ? 'member' : 'muted small', title: m.detail }, m.text),
       n ? el('span', { class: 'badge' }, `● running${n > 1 ? ` ×${n}` : ''}`) : '',
       rmBtn,
       starBtn,
@@ -211,14 +218,20 @@ function charRows(state, a, c, fav) {
   return out;
 }
 
+// Human name of a client id, for tooltips and dialogs.
+function clientLabel(client) {
+  return client === 'official' ? 'official client' : client === 'rs3' ? 'RuneScape 3' : 'RuneLite';
+}
+
 function render(state) {
   current = state;
   $('#version').textContent = `v${state.version}`;
   $('#client').value = state.settings.client;
   $('#path-runelite').textContent = state.settings.paths.runelite || '(not set)';
   $('#path-official').textContent = state.settings.paths.official || '(not set)';
+  $('#path-rs3').textContent = state.settings.paths.rs3 || '(not set)';
   // Don't clobber text the user is typing when a state event arrives.
-  for (const k of ['runelite', 'official']) {
+  for (const k of ['runelite', 'official', 'rs3']) {
     const box = $(`#args-${k}`);
     if (document.activeElement !== box) box.value = (state.settings.args || {})[k] || '';
   }

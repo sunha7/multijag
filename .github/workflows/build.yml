@@ -42,3 +42,4 @@ jobs:
           releaseName: MultiJag ${{ github.ref_name }}
           releaseDraft: true
           args: ${{ matrix.args }}
+          uploadPlainBinary: ${{ matrix.os == 'windows-latest' }}

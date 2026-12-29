@@ -256,6 +256,7 @@ async fn add_account(app: AppHandle) -> Result<(), String> {
                     secrets: sealed,
                     imported: false,
                     nickname: None,
+                    last_refreshed: None,
                 });
             }
             store.save(&st.dir);
@@ -277,15 +278,10 @@ async fn add_account(app: AppHandle) -> Result<(), String> {
     }
 }
 
-#[tauri::command]
-async fn refresh_characters(app: AppHandle, id: String) -> Result<(), String> {
-    if with_account(&app.state::<AppState>(), &id, |a| a.imported)? {
-        return Ok(()); // imported files describe exactly one character
-    }
-    let sid = ensure_session(&app, &id).await?;
-    let mut characters = jagex::get_characters(&sid).await?;
-    let st = app.state::<AppState>();
-    with_account(&st, &id, |a| {
+/// Replaces an account's character list with a fresh one from Jagex, keeping everything the user
+/// set (order, hidden, favourite, nickname, launch options).
+fn merge_characters(st: &AppState, id: &str, mut characters: Vec<Character>) -> Result<(), String> {
+    with_account(st, id, |a| {
         // Keep the user's custom order; characters not seen before go last.
         let pos = |c: &Character| a.characters.iter().position(|o| o.account_id == c.account_id).unwrap_or(usize::MAX);
         characters.sort_by_key(pos);
@@ -297,9 +293,77 @@ async fn refresh_characters(app: AppHandle, id: String) -> Result<(), String> {
             c.args = a.characters.iter().find(|o| o.account_id == c.account_id).map(|o| o.args.clone()).unwrap_or_default();
         }
         a.characters = characters;
-    })?;
+        a.last_refreshed = Some(jagex::now_ms());
+    })
+}
+
+#[tauri::command]
+async fn refresh_characters(app: AppHandle, id: String) -> Result<(), String> {
+    if with_account(&app.state::<AppState>(), &id, |a| a.imported)? {
+        return Ok(()); // imported files describe exactly one character
+    }
+    let sid = ensure_session(&app, &id).await?;
+    let characters = jagex::get_characters(&sid).await?;
+    merge_characters(&app.state::<AppState>(), &id, characters)?;
     emit(&app);
     Ok(())
+}
+
+/// Characters (and so membership status) are re-read in the background when an account's last
+/// refresh is older than this. A manual refresh (↻) counts too.
+const AUTO_REFRESH_MAX_AGE_MS: i64 = 24 * 60 * 60 * 1000;
+/// After a failed or skipped attempt on an account, leave it alone this long (in this run).
+const AUTO_REFRESH_RETRY: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// True when an account has never been refreshed, or not within the last 24 hours.
+fn refresh_due(last_refreshed: Option<i64>, now_ms: i64) -> bool {
+    last_refreshed.map_or(true, |t| now_ms - t >= AUTO_REFRESH_MAX_AGE_MS || t > now_ms)
+}
+
+/// Quietly refreshes every non-imported account that is due. It never opens a sign-in window: an
+/// account without a valid game session is skipped until the user refreshes it (or launches from
+/// it) by hand. Accounts refreshed within the last 24 hours are left alone, with no network use.
+async fn refresh_due_quiet(app: &AppHandle, attempted: &mut HashMap<String, std::time::Instant>) {
+    let now = jagex::now_ms();
+    let ids: Vec<String> = {
+        let st = app.state::<AppState>();
+        let store = st.store.lock().unwrap();
+        store.accounts.iter().filter(|a| !a.imported && refresh_due(a.last_refreshed, now)).map(|a| a.id.clone()).collect()
+    };
+    let mut changed = false;
+    for id in ids {
+        if attempted.get(&id).is_some_and(|t| t.elapsed() < AUTO_REFRESH_RETRY) {
+            continue;
+        }
+        attempted.insert(id.clone(), std::time::Instant::now());
+        let st = app.state::<AppState>();
+        if key(&st).is_err() {
+            return; // locked meanwhile
+        }
+        let Some(sid) = read_secrets(&st, &id).ok().and_then(|s| s.session_id) else { continue };
+        if !jagex::is_session_valid(&sid).await {
+            continue;
+        }
+        if let Ok(characters) = jagex::get_characters(&sid).await {
+            changed |= merge_characters(&st, &id, characters).is_ok(); // account may have been removed meanwhile
+        }
+    }
+    if changed {
+        emit(app);
+    }
+}
+
+/// Checks once a minute (cheap and local) whether any account is due, only while unlocked.
+fn start_auto_refresh(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut attempted: HashMap<String, std::time::Instant> = HashMap::new();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            if key(&app.state::<AppState>()).is_ok() {
+                refresh_due_quiet(&app, &mut attempted).await;
+            }
+        }
+    });
 }
 
 #[tauri::command]
@@ -716,6 +780,9 @@ fn open_link(app: AppHandle, url: String) -> Result<(), String> {
 
 #[tauri::command]
 fn set_client(app: AppHandle, client: String) {
+    if !store::CLIENTS.contains(&client.as_str()) {
+        return;
+    }
     let st = app.state::<AppState>();
     {
         let mut store = st.store.lock().unwrap();
@@ -812,6 +879,7 @@ fn add_imported(store: &mut Store, key: &[u8; 32], items: Vec<(Character, HashMa
                 secrets: None,
                 imported: true,
                 nickname: None,
+                last_refreshed: None,
             });
             store.accounts.len() - 1
         }
@@ -1167,6 +1235,9 @@ fn set_character_args(app: AppHandle, id: String, character_id: String, client: 
 
 #[tauri::command]
 fn set_args(app: AppHandle, client: String, args: String) {
+    if !store::CLIENTS.contains(&client.as_str()) {
+        return;
+    }
     let st = app.state::<AppState>();
     {
         let mut store = st.store.lock().unwrap();
@@ -1179,6 +1250,9 @@ fn set_args(app: AppHandle, client: String, args: String) {
 #[tauri::command]
 async fn browse_client(app: AppHandle, client: String) -> Result<(), String> {
     use tauri_plugin_dialog::DialogExt;
+    if !store::CLIENTS.contains(&client.as_str()) {
+        return Err("Unknown client".into());
+    }
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog().file().set_title("Select the game client executable").pick_file(move |p| {
         let _ = tx.send(p);
@@ -1243,6 +1317,7 @@ fn main() {
                 running: Mutex::new(HashMap::new()),
                 batch: Mutex::new(None),
             });
+            start_auto_refresh(app.handle().clone());
             #[cfg(debug_assertions)]
             if let Ok(base) = std::env::var("MULTIJAG_CAPTURE_TEST") {
                 capture_selftest(app.handle().clone(), base);
@@ -1309,7 +1384,7 @@ mod tests {
     fn store_with_secret(key: &[u8; 32]) -> Store {
         let mut st = empty_store();
         let secrets = Secrets { cred_env: env("s"), ..Default::default() };
-        st.accounts.push(Account { id: "a".into(), name: "a".into(), partition: String::new(), characters: vec![], secrets: Some(seal(key, &secrets)), imported: false, nickname: None });
+        st.accounts.push(Account { id: "a".into(), name: "a".into(), partition: String::new(), characters: vec![], secrets: Some(seal(key, &secrets)), imported: false, nickname: None, last_refreshed: None });
         st
     }
 
@@ -1398,9 +1473,9 @@ mod tests {
         // Two legacy one-account-per-file imports plus a normal account.
         for (id, sid) in [("1", "s1"), ("2", "s2")] {
             let secrets = Secrets { cred_env: env(sid), ..Default::default() };
-            st.accounts.push(Account { id: format!("cred-{id}"), name: id.into(), partition: String::new(), characters: vec![chr(id, id)], secrets: Some(seal(&key, &secrets)), imported: true, nickname: None });
+            st.accounts.push(Account { id: format!("cred-{id}"), name: id.into(), partition: String::new(), characters: vec![chr(id, id)], secrets: Some(seal(&key, &secrets)), imported: true, nickname: None, last_refreshed: None });
         }
-        st.accounts.push(Account { id: "normal".into(), name: "n".into(), partition: "p".into(), characters: vec![], secrets: None, imported: false, nickname: None });
+        st.accounts.push(Account { id: "normal".into(), name: "n".into(), partition: "p".into(), characters: vec![], secrets: None, imported: false, nickname: None, last_refreshed: None });
         assert!(migrate_legacy_imported(&mut st, &key));
         assert_eq!(st.accounts.len(), 2);
         let g = st.accounts.iter().find(|a| a.id == "imported").unwrap();
@@ -1460,7 +1535,7 @@ mod tests {
         use crate::group::{GroupMember, LaunchGroup};
         let mut store = empty_store();
         store.settings.args.insert("runelite".into(), "GLOBAL".into());
-        let mut a = Account { id: "a".into(), name: "A".into(), partition: "p".into(), characters: vec![chr("c1", "One"), chr("c2", "Two"), chr("c3", "Three")], secrets: None, imported: false, nickname: None };
+        let mut a = Account { id: "a".into(), name: "A".into(), partition: "p".into(), characters: vec![chr("c1", "One"), chr("c2", "Two"), chr("c3", "Three")], secrets: None, imported: false, nickname: None, last_refreshed: None };
         a.characters[0].args.insert("runelite".into(), "OWN1".into());
         a.characters[1].favorite = true;
         a.characters[2].favorite = true;
@@ -1507,5 +1582,35 @@ mod tests {
         let again = Store::load(&dir);
         assert_eq!(again.groups[0].id, store.groups[0].id);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_is_due_only_after_24_hours() {
+        use super::refresh_due;
+        let now = 1_000_000_000_000i64;
+        let hour = 3_600_000i64;
+        assert!(refresh_due(None, now));
+        assert!(!refresh_due(Some(now - 23 * hour), now));
+        assert!(refresh_due(Some(now - 24 * hour), now));
+        assert!(refresh_due(Some(now - 30 * hour), now));
+        assert!(refresh_due(Some(now + hour), now)); // clock moved backwards: don't trust it
+    }
+
+    #[test]
+    fn every_known_client_has_a_default_path_entry() {
+        let paths = crate::store::default_paths();
+        for c in crate::store::CLIENTS {
+            assert!(paths.contains_key(c), "missing default path entry for {c}");
+        }
+    }
+
+    #[test]
+    fn install_candidates_cover_other_drives_and_fall_back_to_first() {
+        use crate::store::{jagex_game_path, windows_install_candidates};
+        let c = windows_install_candidates("RuneScape\\RuneScape.exe");
+        assert_eq!(c[0], "C:\\Program Files (x86)\\Jagex Launcher\\Games\\RuneScape\\RuneScape.exe");
+        assert!(c.contains(&"D:\\Program Files (x86)\\Jagex Launcher\\Games\\RuneScape\\RuneScape.exe".to_string()));
+        assert_eq!(jagex_game_path(&c), c[0]); // nothing of the sort exists on this machine
+        assert_eq!(jagex_game_path(&[]), "");
     }
 }

@@ -48,6 +48,9 @@ pub struct Account {
     /// User-chosen label shown instead of `name` (which stays visible beside it).
     #[serde(default)]
     pub nickname: Option<String>,
+    /// When the characters were last re-read from Jagex (ms since the Unix epoch).
+    #[serde(default)]
+    pub last_refreshed: Option<i64>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -80,22 +83,48 @@ struct StoreFile {
     accounts: Vec<Account>,
 }
 
+/// Where the Jagex Launcher may have installed a game (`rel` is relative to its `Games` folder):
+/// the usual Program Files spots, then the same two folders on every other drive letter.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn windows_install_candidates(rel: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for pf in ["C:\\Program Files (x86)", "C:\\Program Files"] {
+        out.push(format!("{pf}\\Jagex Launcher\\Games\\{rel}"));
+    }
+    for d in 'D'..='Z' {
+        for pf in ["Program Files (x86)", "Program Files"] {
+            out.push(format!("{d}:\\{pf}\\Jagex Launcher\\Games\\{rel}"));
+        }
+    }
+    out
+}
+
+/// First candidate that exists; otherwise the first one, so the settings show where we looked.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn jagex_game_path(candidates: &[String]) -> String {
+    candidates.iter().find(|p| Path::new(p).exists()).or_else(|| candidates.first()).cloned().unwrap_or_default()
+}
+
+/// Client ids MultiJag knows about (keys of `Settings::paths` / `Settings::args`).
+pub const CLIENTS: [&str; 3] = ["runelite", "official", "rs3"];
+
 pub fn default_paths() -> HashMap<String, String> {
     let exists = |p: &str| Path::new(p).exists();
     let first = |cands: &[String]| cands.iter().find(|p| exists(p)).cloned().unwrap_or_default();
 
     #[cfg(target_os = "windows")]
-    let (runelite, official) = {
+    let (runelite, official, rs3) = {
         let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
         (
             format!("{local}\\RuneLite\\RuneLite.exe"),
-            "C:\\Program Files (x86)\\Jagex Launcher\\Games\\Old School RuneScape\\Client\\osclient.exe".to_string(),
+            jagex_game_path(&windows_install_candidates("Old School RuneScape\\Client\\osclient.exe")),
+            jagex_game_path(&windows_install_candidates("RuneScape\\RuneScape.exe")),
         )
     };
     #[cfg(target_os = "macos")]
-    let (runelite, official) = ("/Applications/RuneLite.app/Contents/MacOS/RuneLite".to_string(), String::new());
+    let (runelite, official, rs3) = ("/Applications/RuneLite.app/Contents/MacOS/RuneLite".to_string(), String::new(), String::new());
     #[cfg(all(unix, not(target_os = "macos")))]
-    let (runelite, official) = {
+    let (runelite, official, rs3) = {
         let home = std::env::var("HOME").unwrap_or_default();
         (
             first(&[
@@ -105,11 +134,12 @@ pub fn default_paths() -> HashMap<String, String> {
                 format!("{home}/.local/share/RuneLite/RuneLite.AppImage"),
             ]),
             String::new(),
+            first(&[format!("{home}/Jagex/launcher/rs2client")]),
         )
     };
     let _ = first;
 
-    HashMap::from([("runelite".to_string(), runelite), ("official".to_string(), official)])
+    HashMap::from([("runelite".to_string(), runelite), ("official".to_string(), official), ("rs3".to_string(), rs3)])
 }
 
 impl Store {
